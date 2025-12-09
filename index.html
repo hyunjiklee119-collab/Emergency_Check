@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>비상 대피 인원 점호 상황판 (Google Sheets Ver.)</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- [삭제됨] PapaParse (CSV 파싱 라이브러리) - 구글 시트 직접 편집으로 대체 -->
+
+    <style>
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        body { background-color: #f9fafb; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        .loading-spinner { border: 4px solid #f3f3f3; border-top: 4px solid #3498db; border-radius: 50%; width: 30px; height: 30px; animation: spin 1s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .animate-slide-up { animation: slideUp 0.3s ease-out; }
+        @keyframes slideUp { from { transform: translateY(20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+        .modal-overlay { background-color: rgba(0, 0, 0, 0.5); }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        // -----------------------------------------------------------
+        // 설정 및 상수
+        // -----------------------------------------------------------
+        const TARGET_LOCATION_KEYWORD = "진위"; 
+        
+        // [설정] 구글 앱스크립트 웹 앱 URL (외부 접속용)
+        const GAS_API_URL = "https://script.google.com/macros/s/AKfycby7xHTlpssiHBLfo5D8sixNEib8wM9zZcs66Ke7YTnqOhEUAQKeQJRKYRpo7t8SJmm9/exec";
+
+        // 아이콘 컴포넌트 (Lucide React 스타일)
+        const IconBase = ({ children, size = 20, className = "", ...props }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} {...props}>{children}</svg>
+        );
+        const AlertCircle = (p) => <IconBase {...p}><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></IconBase>;
+        const Search = (p) => <IconBase {...p}><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="16.65"/></IconBase>;
+        const RefreshCw = (p) => <IconBase {...p}><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 21v-5h5"/></IconBase>;
+        const ExternalLink = (p) => <IconBase {...p}><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></IconBase>;
+
+        // 자위소방대/잔류자 관련 상수
+        const RESPONSE_TASKS = [
+            { id: 'fire_report', label: '화재 발견/전파', icon: '📢' },
+            { id: 'emergency_broadcast', label: '비상 방송 송출', icon: '🔊' },
+            { id: 'call_119', label: '119 신고', icon: '🚒' },
+            { id: 'initial_extinguish', label: '초기 소화 시도', icon: '🧯' },
+            { id: 'fire_shutter', label: '방화 셔터 확인', icon: '🚪' },
+            { id: 'cut_power_gas', label: '가스/전기 차단', icon: '⚡' },
+            { id: 'first_aid', label: '환자 응급 처치', icon: '🩹' },
+            { id: 'evacuate_assets', label: '중요 물품 반출', icon: '📦' },
+            { id: 'first_evac_complete', label: '1차 대피 완료', icon: '🏃' },
+            { id: 'final_evac_complete', label: '최종 대피 완료', icon: '🏁' }
+        ];
+
+        // -----------------------------------------------------------
+        // Custom Hook for Google Apps Script Communication
+        // -----------------------------------------------------------
+        const { useState, useEffect, useMemo, useRef } = React;
+
+        // [Unified Backend Caller]
+        const runBackend = (funcName, ...args) => {
+            return new Promise((resolve, reject) => {
+                if (window.google && window.google.script) {
+                    // 1. GAS 환경
+                    window.google.script.run
+                        .withSuccessHandler(resolve)
+                        .withFailureHandler(reject)
+                        [funcName](...args);
+                } else {
+                    // 2. 외부 환경 (URL Fetch)
+                    console.log(`[External] Calling ${funcName} via API`, args);
+                    fetch(GAS_API_URL, {
+                        redirect: "follow",
+                        method: "POST",
+                        headers: { "Content-Type": "text/plain;charset=utf-8" },
+                        body: JSON.stringify({ action: funcName, args: args })
+                    })
+                    .then(response => {
+                        if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+                        return response.json();
+                    })
+                    .then(json => {
+                        if (json.status === 'error') throw new Error(json.message);
+                        resolve(json.result || json); 
+                    })
+                    .catch(reject);
+                }
+            });
+        };
+
+        const useGASData = (interval = 5000) => {
+            const [data, setData] = useState({ personnel: [], response: {}, checks: {} });
+            const [loading, setLoading] = useState(true);
+            const [error, setError] = useState(null);
+            const [lastUpdated, setLastUpdated] = useState(new Date());
+
+            const fetchData = () => {
+                runBackend('getAllData')
+                    .then(res => {
+                        setData(res);
+                        setLoading(false);
+                        setLastUpdated(new Date());
+                    })
+                    .catch(err => {
+                        console.error("Data Fetch Error:", err);
+                        setError(err);
+                        setLoading(false);
+                    });
+            };
+
+            useEffect(() => {
+                fetchData(); // 초기 로드
+                const timer = setInterval(fetchData, interval);
+                return () => clearInterval(timer);
+            }, [interval]);
+
+            return { data, loading, error, lastUpdated, refresh: fetchData };
+        };
+
+        // -----------------------------------------------------------
+        // Components
+        // -----------------------------------------------------------
+
+        // 1. 자위소방대 활동 컴포넌트
+        const ResponseBoard = ({ data, onUpdate }) => {
+            return (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-6">
+                    {RESPONSE_TASKS.map(task => {
+                        const status = data[task.id] || { completed: false };
+                        return (
+                            <div key={task.id} 
+                                onClick={() => {
+                                    const newVal = !status.completed;
+                                    onUpdate(task.id, { 
+                                        completed: newVal, 
+                                        time: newVal ? new Date().toLocaleTimeString('ko-KR') : '',
+                                        note: ''
+                                    });
+                                }}
+                                className={`p-3 rounded-xl border-2 cursor-pointer transition-all text-center flex flex-col items-center justify-center gap-1 min-h-[100px]
+                                    ${status.completed ? 'bg-red-600 border-red-700 text-white' : 'bg-white border-gray-200 text-gray-500 hover:border-red-200'}`}
+                            >
+                                <div className="text-2xl">{task.icon}</div>
+                                <div className="text-xs font-bold">{task.label}</div>
+                                {status.completed && <div className="text-[10px] bg-red-800 px-2 rounded text-white">{status.time}</div>}
+                            </div>
+                        );
+                    })}
+                </div>
+            );
+        };
+
+        // 2. 메인 애플리케이션
+        const App = () => {
+            const { data, loading, refresh, lastUpdated } = useGASData(10000); // 10초마다 폴링
+            const [activeTab, setActiveTab] = useState('rollcall');
+            const [searchTerm, setSearchTerm] = useState('');
+            const [isAdmin, setIsAdmin] = useState(false);
+
+            // 업데이트 함수들
+            const handleUpdateStatus = (id, newStatus) => {
+                runBackend('updatePersonStatus', id, { status: newStatus })
+                    .then(() => refresh());
+            };
+
+            const handleToggleException = (id, currentVal) => {
+                runBackend('updatePersonStatus', id, { 
+                    isException: !currentVal,
+                    status: !currentVal ? 'safe' : 'missing',
+                    location: !currentVal ? '현장 부재' : '위치 확인 중'
+                }).then(() => refresh());
+            };
+
+            const handleUpdateResponse = (taskId, payload) => {
+                if(!isAdmin) return alert("관리자만 변경 가능합니다.");
+                runBackend('updateResponseLog', taskId, payload)
+                    .then(() => refresh());
+            };
+
+            // 필터링
+            const filteredPersonnel = useMemo(() => {
+                if (!data.personnel) return [];
+                if (!searchTerm) return [];
+                return data.personnel.filter(p => 
+                    p.name.includes(searchTerm) || 
+                    (p.team && p.team.includes(searchTerm)) ||
+                    (p.position && p.position.includes(searchTerm))
+                );
+            }, [data.personnel, searchTerm]);
+
+            // 통계
+            const stats = useMemo(() => {
+                const list = data.personnel || [];
+                const total = list.length;
+                const safe = list.filter(p => p.status === 'safe').length;
+                return { total, safe, percent: total > 0 ? Math.round((safe/total)*100) : 0 };
+            }, [data.personnel]);
+
+            if (loading && !data.personnel.length) return <div className="h-screen flex items-center justify-center flex-col gap-4"><div className="loading-spinner"></div><p>데이터 로딩 중...</p></div>;
+
+            return (
+                <div className="min-h-screen pb-20">
+                    {/* Header */}
+                    <header className="bg-slate-900 text-white p-4 sticky top-0 z-50 shadow-lg">
+                        <div className="max-w-3xl mx-auto flex justify-between items-center">
+                            <div>
+                                <h1 className="text-xl font-bold flex items-center gap-2">
+                                    <AlertCircle className="text-red-500" /> 비상 대피 상황판
+                                </h1>
+                                <p className="text-xs text-slate-400 mt-1 flex items-center gap-1">
+                                    Google Sheets Ver. 
+                                    {/* (선택사항) 시트로 이동하는 링크를 넣어도 좋습니다 */}
+                                </p>
+                            </div>
+                            <div className="text-right">
+                                <div className="text-2xl font-bold text-green-400">{stats.percent}%</div>
+                                <div className="text-xs text-slate-400">대피 완료 ({stats.safe}/{stats.total})</div>
+                            </div>
+                        </div>
+                    </header>
+
+                    {/* Tab Nav */}
+                    <div className="bg-white border-b sticky top-[72px] z-40">
+                        <div className="max-w-3xl mx-auto flex">
+                            <button onClick={()=>setActiveTab('rollcall')} className={`flex-1 py-3 text-sm font-bold border-b-2 ${activeTab==='rollcall' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500'}`}>
+                                대피 현황
+                            </button>
+                            <button onClick={()=>setActiveTab('response')} className={`flex-1 py-3 text-sm font-bold border-b-2 ${activeTab==='response' ? 'border-red-600 text-red-600' : 'border-transparent text-gray-500'}`}>
+                                자위소방대
+                            </button>
+                        </div>
+                    </div>
+
+                    <main className="max-w-3xl mx-auto p-4">
+                        {/* Tab 1: 대피 현황 */}
+                        {activeTab === 'rollcall' && (
+                            <div className="animate-slide-up space-y-4">
+                                <div className="bg-blue-50 p-4 rounded-xl border border-blue-100 flex items-center justify-between">
+                                    <div className="text-xs text-blue-800">
+                                        마지막 업데이트: {lastUpdated.toLocaleTimeString()}
+                                    </div>
+                                    <button onClick={refresh} className="p-2 bg-white rounded-full shadow-sm hover:bg-blue-100 transition-colors">
+                                        <RefreshCw size={16} className="text-blue-600"/>
+                                    </button>
+                                </div>
+
+                                <div className="relative">
+                                    <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={18} />
+                                    <input 
+                                        type="text" 
+                                        placeholder="이름 검색..." 
+                                        value={searchTerm}
+                                        onChange={e => setSearchTerm(e.target.value)}
+                                        className="w-full pl-10 pr-4 py-3 rounded-xl border border-gray-200 shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                </div>
+
+                                {/* 검색 결과 */}
+                                <div className="space-y-3">
+                                    {searchTerm && filteredPersonnel.length === 0 && (
+                                        <div className="text-center py-8 text-gray-400">검색 결과가 없습니다.</div>
+                                    )}
+                                    {searchTerm === '' && (
+                                        <div className="text-center py-12 bg-white rounded-xl border border-dashed border-gray-300">
+                                            <p className="text-gray-500 font-bold mb-2">이름을 검색하여 상태를 입력하세요.</p>
+                                            <p className="text-xs text-gray-400">
+                                                명단 추가/수정은 구글 시트의 <br/>
+                                                <span className="font-mono bg-gray-100 px-1 rounded">Personnel</span> 탭에서 직접 관리하세요.
+                                            </p>
+                                        </div>
+                                    )}
+                                    {filteredPersonnel.map(p => (
+                                        <div key={p.id} className={`bg-white p-4 rounded-xl shadow-sm border-l-4 ${p.status === 'safe' ? 'border-green-500' : p.status === 'danger' ? 'border-red-500' : 'border-gray-300'}`}>
+                                            <div className="flex justify-between items-start mb-3">
+                                                <div>
+                                                    <h3 className={`font-bold text-lg ${p.isException ? 'line-through text-gray-400' : ''}`}>{p.name}</h3>
+                                                    <p className="text-xs text-gray-500">{p.division} / {p.team} {p.position}</p>
+                                                </div>
+                                                <button onClick={()=>handleToggleException(p.id, p.isException)} className={`text-xs px-2 py-1 rounded border ${p.isException ? 'bg-slate-800 text-white' : 'bg-white text-gray-500'}`}>
+                                                    {p.isException ? '부재중' : '부재확인'}
+                                                </button>
+                                            </div>
+                                            
+                                            {!p.isException && (
+                                                <div className="grid grid-cols-3 gap-2">
+                                                    <button onClick={()=>handleUpdateStatus(p.id, 'safe')} className={`py-2 rounded font-bold text-sm ${p.status==='safe' ? 'bg-green-600 text-white' : 'bg-gray-50 text-green-600 border'}`}>확인</button>
+                                                    <button onClick={()=>handleUpdateStatus(p.id, 'missing')} className={`py-2 rounded font-bold text-sm ${p.status==='missing' ? 'bg-gray-600 text-white' : 'bg-gray-50 text-gray-600 border'}`}>미확인</button>
+                                                    <button onClick={()=>handleUpdateStatus(p.id, 'danger')} className={`py-2 rounded font-bold text-sm ${p.status==='danger' ? 'bg-red-600 text-white animate-pulse' : 'bg-gray-50 text-red-600 border'}`}>SOS</button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Tab 2: 자위소방대 */}
+                        {activeTab === 'response' && (
+                            <div className="animate-slide-up">
+                                <div className="mb-4 flex justify-between items-center">
+                                    <h3 className="font-bold text-gray-700">초기 대응 활동 현황</h3>
+                                    <button onClick={()=>setIsAdmin(!isAdmin)} className={`text-xs px-2 py-1 rounded ${isAdmin ? 'bg-red-600 text-white' : 'bg-gray-200'}`}>
+                                        {isAdmin ? '관리자 모드 ON' : '관리자 로그인'}
+                                    </button>
+                                </div>
+                                <ResponseBoard data={data.response} onUpdate={handleUpdateResponse} />
+                                
+                                <div className="bg-yellow-50 p-4 rounded-xl text-xs text-yellow-800 border border-yellow-200">
+                                    <p className="font-bold mb-1">📢 안내</p>
+                                    Google Sheets 특성상 데이터 반영에 1~3초 정도 지연이 발생할 수 있습니다.
+                                </div>
+                            </div>
+                        )}
+                    </main>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
